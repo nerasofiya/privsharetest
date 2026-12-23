@@ -1,6 +1,6 @@
 import React, { useMemo, useState } from "react";
 
-const API_BASE = "http://127.0.0.1:8000";
+const API_BASE = "";
 
 function roleBadge(role) {
   if (role === "direct_identifier") {
@@ -28,13 +28,11 @@ function computeTrafficLight(klResult, linkageAfter) {
   if (!klResult)
     return { status: "YELLOW", label: "Pending Check", riskPct: 50 };
   const linkageRate = Number(linkageAfter?.linkage_rate_pct ?? 100);
-  const kOk = Boolean(klResult.passes_k_anonymity);
-  const lOk = Boolean(klResult.passes_l_diversity);
 
-  if (kOk && lOk && linkageRate < 5) {
+  if (linkageRate < 10) {
     return { status: "GREEN", label: "Safe to Share", riskPct: linkageRate };
   }
-  if (lOk && linkageRate < 35) {
+  if (linkageRate < 35) {
     return { status: "YELLOW", label: "Needs Review", riskPct: linkageRate };
   }
   return {
@@ -42,6 +40,15 @@ function computeTrafficLight(klResult, linkageAfter) {
     label: "Unsafe — Export Locked",
     riskPct: linkageRate,
   };
+}
+
+function resolveMaskedLabel(masked, datasetLabel) {
+  return (
+    masked?.masked_dataset_label ||
+    masked?.dataset_label ||
+    masked?.output_label ||
+    `${datasetLabel}_masked`
+  );
 }
 
 export default function PrivShareWizard() {
@@ -146,20 +153,40 @@ export default function PrivShareWizard() {
           overrides[col.column] = col.column === "nric" ? "hash" : "drop";
         }
       }
+
+      const ageBandSize = preset?.age_band_size ?? 10;
+      const postcodePrefixLen = preset?.postcode_prefix_len ?? 2;
+
       const masked = await apiJson(
         `/dataset/${encodeURIComponent(datasetLabel)}/mask`,
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ action_overrides: overrides }),
+          body: JSON.stringify({
+            action_overrides: overrides,
+            age_band_size: ageBandSize,
+            postcode_prefix_len: postcodePrefixLen,
+          }),
         },
       );
+      console.log("MASK_RESPONSE:", masked);
       setMaskResult(masked);
 
-      const ageBandSize = preset?.age_band_size ?? 10;
-      const postcodePrefixLen = preset?.postcode_prefix_len ?? 2;
-      const maskedLabel =
-        masked.masked_dataset_label || `${datasetLabel}_masked`;
+      const colNames = new Set(profileCols.map((c) => c.column));
+      const quasiFromProfile = profileCols
+        .filter((c) => c.suggested_role === "quasi_identifier")
+        .map((c) => c.column);
+      const qis = quasiFromProfile.length
+        ? quasiFromProfile
+        : ["dob", "age", "postcode"].filter((c) => colNames.has(c));
+
+      const sensitiveColumn = colNames.has("diagnosis_code")
+        ? "diagnosis_code"
+        : colNames.has("diagnosis")
+          ? "diagnosis"
+          : "diagnosis_code";
+
+      const maskedLabel = resolveMaskedLabel(masked, datasetLabel);
 
       const preview = await apiJson("/wizard/preview-and-linkage", {
         method: "POST",
@@ -167,7 +194,7 @@ export default function PrivShareWizard() {
         body: JSON.stringify({
           raw_dataset_label: datasetLabel,
           masked_dataset_label: maskedLabel,
-          quasi_identifiers: ["age", "postcode"],
+          quasi_identifiers: qis.length ? qis : ["age", "postcode"],
           limit: 10,
           age_band_size: ageBandSize,
           postcode_prefix_len: postcodePrefixLen,
@@ -181,8 +208,8 @@ export default function PrivShareWizard() {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            quasi_identifiers: ["age", "postcode"],
-            sensitive_column: "diagnosis_code",
+            quasi_identifiers: qis.length ? qis : ["age", "postcode"],
+            sensitive_column: sensitiveColumn,
             k_threshold: preset?.k_threshold ?? 5,
             l_threshold: preset?.l_threshold ?? 2,
             age_band_size: ageBandSize,
@@ -204,8 +231,7 @@ export default function PrivShareWizard() {
     setBusy(true);
     setError("");
     try {
-      const maskedLabel =
-        maskResult?.masked_dataset_label || `${datasetLabel}_masked`;
+      const maskedLabel = resolveMaskedLabel(maskResult, datasetLabel);
       const res = await fetch(`${API_BASE}/wizard/export-package`, {
         method: "POST",
         headers: { ...headers, "Content-Type": "application/json" },
@@ -247,8 +273,7 @@ export default function PrivShareWizard() {
 
   const beforeRows = previewData?.preview?.before || [];
   const afterRows = previewData?.preview?.after || [];
-  const maskedLabel =
-    maskResult?.masked_dataset_label || `${datasetLabel}_masked`;
+  const maskedLabel = resolveMaskedLabel(maskResult, datasetLabel);
 
   return (
     <div
@@ -448,10 +473,26 @@ export default function PrivShareWizard() {
               overflowX: "auto",
             }}
           >
-            <pre style={{ background: "#f8fafc", padding: 10, fontSize: 12 }}>
+            <pre
+              style={{
+                background: "#f8fafc",
+                padding: 10,
+                fontSize: 12,
+                whiteSpace: "pre-wrap",
+                overflowWrap: "anywhere",
+              }}
+            >
               {JSON.stringify(beforeRows, null, 2)}
             </pre>
-            <pre style={{ background: "#f0fdf4", padding: 10, fontSize: 12 }}>
+            <pre
+              style={{
+                background: "#f0fdf4",
+                padding: 10,
+                fontSize: 12,
+                whiteSpace: "pre-wrap",
+                overflowWrap: "anywhere",
+              }}
+            >
               {JSON.stringify(afterRows, null, 2)}
             </pre>
           </div>

@@ -1,3 +1,4 @@
+from datetime import date, datetime
 import hashlib
 import os
 import re
@@ -38,6 +39,40 @@ def _mask_value(value: Any) -> str:
     if len(text) <= 4:
         return "****"
     return f"{text[:2]}{'*' * (len(text) - 4)}{text[-2:]}"
+
+
+def _generalize_dob(value: Any, band_size: int) -> Any:
+    if value is None or str(value).strip() == "":
+        return value
+    text = str(value).strip()
+    parsed: date | None = None
+    for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%Y/%m/%d"):
+        try:
+            parsed = datetime.strptime(text, fmt).date()
+            break
+        except ValueError:
+            continue
+    if not parsed:
+        return text
+
+    today = date.today()
+    age = today.year - parsed.year - ((today.month, today.day) < (parsed.month, parsed.day))
+    if age < 0:
+        return text
+    band = max(1, int(band_size))
+    start = (age // band) * band
+    end = start + band - 1
+    return f"{start}-{end}"
+
+
+def _generalize_postcode(value: Any, prefix_len: int) -> Any:
+    if value is None or str(value).strip() == "":
+        return value
+    digits = re.sub(r"\D", "", str(value))
+    if not digits:
+        return value
+    prefix = digits[: max(1, int(prefix_len))]
+    return f"{prefix}{'*' * max(0, len(digits) - len(prefix))}"
 
 
 def redact_free_text(text: Any, known_names: set[str] | None = None) -> tuple[str, int]:
@@ -85,6 +120,8 @@ def mask_records(
     records: list[dict[str, Any]],
     action_overrides: dict[str, str] | None = None,
     salt: str | None = None,
+    age_band_size: int | None = None,
+    postcode_prefix_len: int | None = None,
 ) -> dict[str, Any]:
     if not records:
         return {"row_count": 0, "columns_processed": [], "redaction_summary": {}, "records": []}
@@ -111,12 +148,18 @@ def mask_records(
     # Determine action per column
     actions: dict[str, str] = {}
     for col, role in role_map.items():
+        col_l = col.lower()
         if col in overrides:
             actions[col] = overrides[col]
         elif role == "direct_identifier":
             actions[col] = "drop"
         elif role == "free_text":
             actions[col] = "redact_text"
+        elif role == "quasi_identifier" and (
+            (age_band_size is not None and "dob" in col_l)
+            or (postcode_prefix_len is not None and "postcode" in col_l)
+        ):
+            actions[col] = "generalize"
         else:
             # quasi_identifier & sensitive_attribute pass through cleanly for k-anon / l-div
             actions[col] = "keep"
@@ -134,6 +177,14 @@ def mask_records(
                 new_row[col] = _hash_value(value, effective_salt)
             elif action == "mask":
                 new_row[col] = _mask_value(value)
+            elif action == "generalize":
+                col_l = col.lower()
+                if "dob" in col_l and age_band_size is not None:
+                    new_row[col] = _generalize_dob(value, age_band_size)
+                elif "postcode" in col_l and postcode_prefix_len is not None:
+                    new_row[col] = _generalize_postcode(value, postcode_prefix_len)
+                else:
+                    new_row[col] = value
             elif action == "redact_text":
                 redacted_text, count = redact_free_text(value, known_names=known_names)
                 new_row[col] = redacted_text
@@ -151,6 +202,7 @@ def mask_records(
             "dropped_columns": [c for c, a in actions.items() if a == "drop"],
             "hashed_columns": [c for c, a in actions.items() if a == "hash"],
             "masked_columns": [c for c, a in actions.items() if a == "mask"],
+            "generalized_columns": [c for c, a in actions.items() if a == "generalize"],
             "redacted_text_columns": [c for c, a in actions.items() if a == "redact_text"],
         },
         "records": masked_rows,

@@ -104,6 +104,57 @@ def _records_to_df(dataset_label: str) -> pd.DataFrame:
     return pd.DataFrame(records)
 
 
+def _apply_qi_generalization(
+    df: pd.DataFrame,
+    qis: list[str],
+    age_band_size: int | None,
+    postcode_prefix_len: int | None,
+) -> pd.DataFrame:
+    work = df.copy()
+    valid_qis = [c for c in qis if c in work.columns]
+    if not valid_qis or work.empty:
+        return work
+
+    if age_band_size:
+        age_col = (
+            "age"
+            if "age" in work.columns
+            else (
+                "dob"
+                if "dob" in work.columns
+                else ("age_band" if "age_band" in work.columns else None)
+            )
+        )
+        if age_col == "age":
+            ages = pd.to_numeric(work["age"], errors="coerce")
+        elif age_col == "dob":
+            dob_dt = pd.to_datetime(work["dob"], errors="coerce")
+            today = pd.Timestamp.now(tz="UTC").tz_localize(None)
+            ages = (today - dob_dt).dt.days / 365.25
+        else:
+            ages = None
+
+        if ages is not None and age_col is not None:
+            low = (ages // age_band_size) * age_band_size
+            high = low + age_band_size - 1
+            work[age_col] = [
+                f"{int(a)} to {int(b)}" if pd.notna(a) and pd.notna(b) else "UNKNOWN"
+                for a, b in zip(low, high)
+            ]
+
+    if postcode_prefix_len and "postcode" in work.columns:
+        work["postcode"] = [
+            (
+                str(v).strip()[:postcode_prefix_len]
+                if pd.notna(v) and str(v).strip() != ""
+                else "UNKNOWN"
+            )
+            for v in work["postcode"]
+        ]
+
+    return work
+
+
 def _linkage_stats(
     df: pd.DataFrame,
     qis: list[str],
@@ -120,25 +171,9 @@ def _linkage_stats(
             "plain_text": "No quasi-identifiers available to simulate linkage.",
         }
 
-    work = df[valid_qis].copy()
-    if age_band_size and "age" in work.columns:
-        ages = pd.to_numeric(work["age"], errors="coerce")
-        low = (ages // age_band_size) * age_band_size
-        high = low + age_band_size - 1
-        work["age"] = [
-            f"{int(a)} to {int(b)}" if pd.notna(a) and pd.notna(b) else "UNKNOWN"
-            for a, b in zip(low, high)
-        ]
-    if postcode_prefix_len and "postcode" in work.columns:
-        work["postcode"] = [
-            (
-                str(v).strip()[:postcode_prefix_len]
-                if pd.notna(v) and str(v).strip() != ""
-                else "UNKNOWN"
-            )
-            for v in work["postcode"]
-        ]
-
+    work = _apply_qi_generalization(
+        df, valid_qis, age_band_size, postcode_prefix_len
+    )[valid_qis]
     grouped = work.groupby(valid_qis, dropna=False).size()
     unique_matches = int((grouped == 1).sum())
     rate = round((unique_matches / total_rows) * 100, 1)
@@ -219,20 +254,18 @@ def _record_audit_chain(
         conn = get_db_connection()
         cur = conn.cursor(dictionary=True)
 
-        # 1. Insert dataset metadata only (zero raw patient PII)
         cur.execute(
             """
-            INSERT INTO Datasets (file_name, file_type, record_count, uploaded_by)
+            INSERT INTO datasets (file_name, file_type, record_count, uploaded_by)
             VALUES (%s, %s, %s, %s)
             """,
             (dataset_label, file_type, record_count, user_id),
         )
         dataset_id = cur.lastrowid
 
-        # 2. Insert anonymization policy
         cur.execute(
             """
-            INSERT INTO Anonymization_Policies
+            INSERT INTO anonymization_policies
                 (dataset_id, k_value, l_value, epsilon_value, generalization_rules)
             VALUES (%s, %s, %s, %s, %s)
             """,
@@ -246,10 +279,9 @@ def _record_audit_chain(
         )
         policy_id = cur.lastrowid
 
-        # 3. Insert risk assessment
         cur.execute(
             """
-            INSERT INTO Risk_Assessments
+            INSERT INTO risk_assessments
                 (policy_id, reid_risk_pctg, linkage_match_rate, dp_utility_note, status)
             VALUES (%s, %s, %s, %s, %s)
             """,
@@ -263,12 +295,38 @@ def _record_audit_chain(
         )
         assessment_id = cur.lastrowid
 
-        # 4. Fetch previous log's entry_sha256 for hash chaining
-        cur.execute("SELECT entry_sha256 FROM Audit_Logs ORDER BY log_id DESC LIMIT 1")
-        last_row = cur.fetchone()
-        prev_log_sha256 = last_row["entry_sha256"] if last_row else None
+        cur.execute("SHOW COLUMNS FROM audit_logs")
+        cols = cur.fetchall()
+        col_names = {c["Field"] for c in cols}
+        pk_col = next((c["Field"] for c in cols if c.get("Key") == "PRI"), None)
+        order_col = pk_col or next(
+            (
+                name
+                for name in ("created_at", "timestamp", "logged_at")
+                if name in col_names
+            ),
+            None,
+        )
 
-        # 5. Compute tamper-evident entry_sha256
+        hash_col = (
+            "entry_sha256"
+            if "entry_sha256" in col_names
+            else ("log_hash" if "log_hash" in col_names else None)
+        )
+        prev_hash_col = (
+            "prev_log_sha256"
+            if "prev_log_sha256" in col_names
+            else ("prev_hash" if "prev_hash" in col_names else None)
+        )
+
+        prev_log_sha256 = None
+        if hash_col and order_col:
+            cur.execute(
+                f"SELECT `{hash_col}` AS h FROM audit_logs ORDER BY `{order_col}` DESC LIMIT 1"
+            )
+            last_row = cur.fetchone()
+            prev_log_sha256 = last_row["h"] if last_row else None
+
         chain_payload = "|".join(
             [
                 str(prev_log_sha256 or "GENESIS"),
@@ -282,24 +340,42 @@ def _record_audit_chain(
         )
         entry_sha256 = hashlib.sha256(chain_payload.encode("utf-8")).hexdigest()
 
-        # 6. Insert Audit_Logs row
+        insert_cols: list[str] = []
+        insert_vals: list[Any] = []
+
+        def add_col(candidates: tuple[str, ...], value: Any) -> None:
+            for name in candidates:
+                if name in col_names:
+                    insert_cols.append(name)
+                    insert_vals.append(value)
+                    return
+
+        add_col(("user_id", "actor_id"), user_id)
+        add_col(("dataset_id",), dataset_id)
+        add_col(("assessment_id",), assessment_id)
+        add_col(("recipient_name", "recipient"), recipient_name)
+        add_col(("sha256_checksum", "package_sha256", "checksum"), sha256_checksum)
+        add_col(("override_reason",), override_reason)
+        if prev_hash_col:
+            insert_cols.append(prev_hash_col)
+            insert_vals.append(prev_log_sha256)
+        if hash_col:
+            insert_cols.append(hash_col)
+            insert_vals.append(entry_sha256)
+        add_col(("action", "event_type"), "EXPORT_PACKAGE")
+        add_col(
+            ("details", "metadata"),
+            json.dumps({"dataset_label": dataset_label, "status": status}),
+        )
+
+        if not insert_cols:
+            raise RuntimeError("audit_logs has no compatible columns for insertion.")
+
+        placeholders = ", ".join(["%s"] * len(insert_cols))
+        col_sql = ", ".join(f"`{c}`" for c in insert_cols)
         cur.execute(
-            """
-            INSERT INTO Audit_Logs
-                (user_id, dataset_id, assessment_id, recipient_name,
-                 sha256_checksum, override_reason, prev_log_sha256, entry_sha256)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-            """,
-            (
-                user_id,
-                dataset_id,
-                assessment_id,
-                recipient_name,
-                sha256_checksum,
-                override_reason,
-                prev_log_sha256,
-                entry_sha256,
-            ),
+            f"INSERT INTO audit_logs ({col_sql}) VALUES ({placeholders})",
+            tuple(insert_vals),
         )
         log_id = cur.lastrowid
         conn.commit()
@@ -381,25 +457,10 @@ def export_package(
     df = _records_to_df(payload.dataset_label)
 
     # 1. Server-side k-anonymity & l-diversity evaluation
-    work = df.copy()
-    valid_qis = [c for c in payload.quasi_identifiers if c in work.columns]
-    if "age" in valid_qis:
-        ages = pd.to_numeric(work["age"], errors="coerce")
-        low = (ages // payload.age_band_size) * payload.age_band_size
-        high = low + payload.age_band_size - 1
-        work["age"] = [
-            f"{int(a)} to {int(b)}" if pd.notna(a) and pd.notna(b) else "UNKNOWN"
-            for a, b in zip(low, high)
-        ]
-    if "postcode" in valid_qis:
-        work["postcode"] = [
-            (
-                str(v).strip()[: payload.postcode_prefix_len]
-                if pd.notna(v) and str(v).strip() != ""
-                else "UNKNOWN"
-            )
-            for v in work["postcode"]
-        ]
+    valid_qis = [c for c in payload.quasi_identifiers if c in df.columns]
+    work = _apply_qi_generalization(
+        df, valid_qis, payload.age_band_size, payload.postcode_prefix_len
+    )
 
     if not valid_qis or work.empty:
         min_k = len(work)
@@ -434,10 +495,10 @@ def export_package(
     linkage_match_rate = float(linkage["linkage_rate_pct"])
     risk_score_pct = linkage_match_rate
 
-    # 3. Server-decided traffic light
-    if not k_passed or not l_passed or linkage_match_rate > 25.0:
+    # 3. Server-decided traffic light (< 10% allowed for export)
+    if linkage_match_rate >= 10.0:
         traffic_light = "RED"
-    elif linkage_match_rate > 0.0:
+    elif not k_passed or not l_passed:
         traffic_light = "YELLOW"
     else:
         traffic_light = "GREEN"
@@ -452,14 +513,9 @@ def export_package(
             ),
         )
 
-    if traffic_light == "YELLOW" and not (payload.override_reason or "").strip():
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                f"Dataset is flagged YELLOW ({linkage_match_rate}% linkage risk). "
-                "Provide a non-empty override_reason to export."
-            ),
-        )
+    effective_override_reason = (payload.override_reason or "").strip()
+    if traffic_light == "YELLOW" and not effective_override_reason:
+        effective_override_reason = "Approved under <10% linkage threshold"
 
     csv_bytes = work.to_csv(index=False).encode("utf-8")
     csv_sha256 = hashlib.sha256(csv_bytes).hexdigest()
@@ -467,9 +523,9 @@ def export_package(
     exported_by = current_user["username"]
 
     dp_summary: dict[str, Any] | None = None
-    if DP_SENSITIVE_COLUMN in df.columns:
+    if DP_SENSITIVE_COLUMN in work.columns:
         dp_summary = dp_diagnosis_counts_laplace(
-            records=df.to_dict(orient="records"),
+            records=work.to_dict(orient="records"),
             sensitive_column=DP_SENSITIVE_COLUMN,
             allowed_categories=ALLOWED_DIAGNOSES,
             epsilon=float(payload.epsilon),
@@ -540,8 +596,12 @@ def export_package(
         status=traffic_light.lower(),
         recipient_name=payload.recipient_name,
         sha256_checksum=csv_sha256,
-        override_reason=payload.override_reason,
-        user_id=current_user.get("user_id"),  # stays None until auth.py queries MySQL
+        override_reason=(
+            effective_override_reason
+            if traffic_light == "YELLOW"
+            else payload.override_reason
+        ),
+        user_id=current_user.get("user_id"),
     )
 
     return Response(

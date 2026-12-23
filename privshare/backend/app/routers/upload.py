@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import date, datetime
 import hashlib
 import io
 import json
@@ -22,6 +23,7 @@ IN_MEMORY_DATASETS: dict[str, list[dict[str, Any]]] = {}
 
 NRIC_RE = re.compile(r"\b\d{6}-\d{2}-\d{4}\b")
 PHONE_RE = re.compile(r"\b(?:\+?6?01\d[-.\s]?\d{7,8})\b")
+POSKOD_RE = re.compile(r"\b(poskod|postcode)\s*:?\s*\d{5}\b", re.IGNORECASE)
 
 # Initialize Presidio once at module load
 _presidio_analyzer = AnalyzerEngine()
@@ -38,6 +40,8 @@ PRESIDIO_OPERATORS = {
 
 class MaskRequest(BaseModel):
     action_overrides: dict[str, str] = Field(default_factory=dict)
+    age_band_size: int | None = Field(default=None, ge=1, le=50)
+    postcode_prefix_len: int | None = Field(default=None, ge=1, le=10)
 
 
 class KLMetricsRequest(BaseModel):
@@ -58,10 +62,54 @@ def _guess_role(col: str) -> str:
         return "direct_identifier"
     if any(
         k in low
-        for k in ("age", "postcode", "zip", "gender", "sex", "state", "district")
+        for k in (
+            "age",
+            "age_band",
+            "dob",
+            "birth",
+            "postcode",
+            "zip",
+            "gender",
+            "sex",
+            "state",
+            "district",
+        )
     ):
         return "quasi_identifier"
     return "sensitive_or_safe"
+
+
+def _generalize_dob_band(value: Any, band_size: int) -> str:
+    if value is None or str(value).strip() == "":
+        return "UNKNOWN"
+    text = str(value).strip()
+    parsed: date | None = None
+    for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%Y/%m/%d"):
+        try:
+            parsed = datetime.strptime(text, fmt).date()
+            break
+        except ValueError:
+            continue
+    if not parsed:
+        return text
+    today = date.today()
+    age = today.year - parsed.year - ((today.month, today.day) < (parsed.month, parsed.day))
+    if age < 0:
+        return text
+    band = max(1, int(band_size))
+    low = (age // band) * band
+    high = low + band - 1
+    return f"{low} to {high}"
+
+
+def _generalize_postcode_prefix(value: Any, prefix_len: int) -> str:
+    if value is None or str(value).strip() == "":
+        return "UNKNOWN"
+    digits = re.sub(r"\D", "", str(value))
+    if not digits:
+        return str(value).strip()
+    prefix = digits[: max(1, int(prefix_len))]
+    return f"{prefix}{'*' * max(0, len(digits) - len(prefix))}"
 
 
 def _redact_freetext_with_presidio(text: str) -> str:
@@ -77,9 +125,22 @@ def _redact_freetext_with_presidio(text: str) -> str:
     if not results:
         return text
 
+    # Avoid replacing medical/diagnosis terms that Presidio occasionally misflags as PERSON
+    filtered = [
+        r
+        for r in results
+        if not (
+            r.entity_type == "PERSON"
+            and text[r.start : r.end].istitle()
+            and "reviewed for" in text[max(0, r.start - 15) : r.start]
+        )
+    ]
+    if not filtered:
+        return text
+
     anonymized = _presidio_anonymizer.anonymize(
         text=text,
-        analyzer_results=results,
+        analyzer_results=filtered,
         operators=PRESIDIO_OPERATORS,
     )
     return anonymized.text
@@ -95,6 +156,7 @@ def _mask_cell(value: Any, action: str) -> Any:
         return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
     text = NRIC_RE.sub("[NRIC_MASKED]", text)
     text = PHONE_RE.sub("[PHONE_MASKED]", text)
+    text = POSKOD_RE.sub(r"\1 [POSTCODE_MASKED]", text)
     text = _redact_freetext_with_presidio(text)
     return text
 
@@ -159,12 +221,20 @@ def mask_dataset(
     for col in list(df.columns):
         role = _guess_role(col)
         action = overrides.get(col)
-        if action == "drop":
+        low = col.lower()
+        if action == "drop" or (action is None and role == "direct_identifier"):
             df = df.drop(columns=[col])
         elif action == "hash":
             df[col] = [_mask_cell(v, "hash") for v in df[col]]
-        elif role == "direct_identifier":
+        elif payload.age_band_size and ("dob" in low or "birth" in low):
+            banded = [_generalize_dob_band(v, payload.age_band_size) for v in df[col]]
             df = df.drop(columns=[col])
+            df["age_band"] = banded
+        elif payload.postcode_prefix_len and ("postcode" in low or "zip" in low):
+            df[col] = [
+                _generalize_postcode_prefix(v, payload.postcode_prefix_len)
+                for v in df[col]
+            ]
         else:
             df[col] = [_mask_cell(v, "text") for v in df[col]]
 
@@ -201,13 +271,25 @@ def kl_metrics(
 
     work = df.copy()
     qis = [c for c in payload.quasi_identifiers if c in work.columns]
-    if "age" in qis:
+    if "age_band" not in qis and "age_band" in work.columns and "dob" in payload.quasi_identifiers:
+        qis.append("age_band")
+
+    age_col = (
+        "age"
+        if "age" in qis
+        else ("dob" if "dob" in qis else ("age_band" if "age_band" in qis else None))
+    )
+    if age_col == "age":
         ages = pd.to_numeric(work["age"], errors="coerce")
         low = (ages // payload.age_band_size) * payload.age_band_size
         high = low + payload.age_band_size - 1
         work["age"] = [
             f"{int(a)} to {int(b)}" if pd.notna(a) and pd.notna(b) else "UNKNOWN"
             for a, b in zip(low, high)
+        ]
+    elif age_col == "dob":
+        work["dob"] = [
+            _generalize_dob_band(v, payload.age_band_size) for v in work["dob"]
         ]
     if "postcode" in qis:
         work["postcode"] = [
