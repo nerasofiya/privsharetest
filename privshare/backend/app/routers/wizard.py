@@ -171,9 +171,9 @@ def _linkage_stats(
             "plain_text": "No quasi-identifiers available to simulate linkage.",
         }
 
-    work = _apply_qi_generalization(
-        df, valid_qis, age_band_size, postcode_prefix_len
-    )[valid_qis]
+    work = _apply_qi_generalization(df, valid_qis, age_band_size, postcode_prefix_len)[
+        valid_qis
+    ]
     grouped = work.groupby(valid_qis, dropna=False).size()
     unique_matches = int((grouped == 1).sum())
     rate = round((unique_matches / total_rows) * 100, 1)
@@ -408,8 +408,16 @@ def resolve_preset(
     k_val = max(2, round(base["k"] * (0.7 + 0.6 * payload.strictness)))
     l_val = max(1, round(base["l"] * (0.75 + 0.5 * payload.strictness)))
     epsilon_val = round(max(0.1, base["epsilon"] * (1.6 - 1.1 * payload.strictness)), 2)
-    age_band = 10 if payload.strictness >= 0.75 else base["age_band"]
-    postcode_prefix = 2 if payload.strictness >= 0.75 else base["postcode_prefix"]
+
+    if payload.strictness >= 0.9:
+        age_band = 20
+        postcode_prefix = 1
+    elif payload.strictness >= 0.75:
+        age_band = 10
+        postcode_prefix = 2
+    else:
+        age_band = base["age_band"]
+        postcode_prefix = base["postcode_prefix"]
 
     return PresetResponse(
         purpose=payload.purpose,
@@ -434,6 +442,13 @@ def preview_and_linkage(
     raw_df = _records_to_df(payload.raw_dataset_label)
     masked_df = _records_to_df(payload.masked_dataset_label)
 
+    after_preview_df = _apply_qi_generalization(
+        masked_df.head(payload.limit),
+        payload.quasi_identifiers,
+        payload.age_band_size,
+        payload.postcode_prefix_len,
+    )
+
     return {
         "before_linkage": _linkage_stats(raw_df, payload.quasi_identifiers),
         "after_linkage": _linkage_stats(
@@ -445,7 +460,7 @@ def preview_and_linkage(
         "preview": {
             "row_limit": payload.limit,
             "before": raw_df.head(payload.limit).fillna("").to_dict(orient="records"),
-            "after": masked_df.head(payload.limit).fillna("").to_dict(orient="records"),
+            "after": after_preview_df.fillna("").to_dict(orient="records"),
         },
     }
 
@@ -461,6 +476,13 @@ def export_package(
     work = _apply_qi_generalization(
         df, valid_qis, payload.age_band_size, payload.postcode_prefix_len
     )
+
+    # Suppress outlier rows where group size < k_value
+    if valid_qis and not work.empty:
+        group_sizes = work.groupby(valid_qis, dropna=False)[valid_qis[0]].transform(
+            "size"
+        )
+        work = work[group_sizes >= payload.k_value].copy()
 
     if not valid_qis or work.empty:
         min_k = len(work)
@@ -485,12 +507,12 @@ def export_package(
     k_passed = min_k >= payload.k_value
     l_passed = min_l >= payload.l_value
 
-    # 2. Server-side linkage risk
+    # 2. Server-side linkage risk (on suppressed & generalized `work`)
     linkage = _linkage_stats(
-        df,
+        work,
         payload.quasi_identifiers,
-        age_band_size=payload.age_band_size,
-        postcode_prefix_len=payload.postcode_prefix_len,
+        age_band_size=None,
+        postcode_prefix_len=None,
     )
     linkage_match_rate = float(linkage["linkage_rate_pct"])
     risk_score_pct = linkage_match_rate

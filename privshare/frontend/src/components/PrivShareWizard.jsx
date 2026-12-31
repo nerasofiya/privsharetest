@@ -28,18 +28,20 @@ function computeTrafficLight(klResult, linkageAfter) {
   if (!klResult)
     return { status: "YELLOW", label: "Pending Check", riskPct: 50 };
   const linkageRate = Number(linkageAfter?.linkage_rate_pct ?? 100);
+  const kOk = Boolean(klResult.passes_k_anonymity);
+  const lOk = Boolean(klResult.passes_l_diversity);
 
-  if (linkageRate < 10) {
-    return { status: "GREEN", label: "Safe to Share", riskPct: linkageRate };
+  if (linkageRate >= 10) {
+    return {
+      status: "RED",
+      label: "Unsafe — Export Locked",
+      riskPct: linkageRate,
+    };
   }
-  if (linkageRate < 35) {
+  if (!kOk || !lOk) {
     return { status: "YELLOW", label: "Needs Review", riskPct: linkageRate };
   }
-  return {
-    status: "RED",
-    label: "Unsafe — Export Locked",
-    riskPct: linkageRate,
-  };
+  return { status: "GREEN", label: "Safe to Share", riskPct: linkageRate };
 }
 
 function resolveMaskedLabel(masked, datasetLabel) {
@@ -75,6 +77,7 @@ export default function PrivShareWizard() {
   const [exportMeta, setExportMeta] = useState(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [overrideReason, setOverrideReason] = useState("");
 
   const headers = useMemo(
     () => ({ Authorization: `Bearer ${token.trim()}` }),
@@ -150,7 +153,7 @@ export default function PrivShareWizard() {
       const overrides = {};
       for (const col of profileCols) {
         if (col.suggested_role === "direct_identifier") {
-          overrides[col.column] = col.column === "nric" ? "hash" : "drop";
+          overrides[col.column] = "drop";
         }
       }
 
@@ -228,6 +231,26 @@ export default function PrivShareWizard() {
 
   async function handleExportPackage() {
     if (trafficLight.status === "RED") return;
+
+    if (trafficLight.status === "YELLOW" && !overrideReason.trim()) {
+      setError("Please enter an override reason before exporting.");
+      return;
+    }
+
+    const colNames = new Set(profileCols.map((c) => c.column));
+    const quasiFromProfile = profileCols
+      .filter((c) => c.suggested_role === "quasi_identifier")
+      .map((c) => c.column);
+    const qis = quasiFromProfile.length
+      ? quasiFromProfile
+      : ["age", "postcode"].filter((c) => colNames.has(c));
+
+    const sensitiveColumn = colNames.has("diagnosis_code")
+      ? "diagnosis_code"
+      : colNames.has("diagnosis")
+        ? "diagnosis"
+        : "diagnosis_code";
+
     setBusy(true);
     setError("");
     try {
@@ -238,11 +261,16 @@ export default function PrivShareWizard() {
         body: JSON.stringify({
           dataset_label: maskedLabel,
           purpose,
-          k_passed: Boolean(klResult?.passes_k_anonymity),
-          l_passed: Boolean(klResult?.passes_l_diversity),
-          risk_score_pct: trafficLight.riskPct,
-          traffic_light: trafficLight.status,
+          recipient_name: preset?.label || "External Recipient",
+          quasi_identifiers: qis.length ? qis : ["age", "postcode"],
+          sensitive_column: sensitiveColumn,
+          k_value: preset?.k_threshold ?? 5,
+          l_value: preset?.l_threshold ?? 2,
+          age_band_size: preset?.age_band_size ?? 10,
+          postcode_prefix_len: preset?.postcode_prefix_len ?? 2,
           epsilon: preset?.epsilon ?? 1.0,
+          override_reason:
+            trafficLight.status === "YELLOW" ? overrideReason.trim() : null,
         }),
       });
       if (!res.ok) {
@@ -498,6 +526,21 @@ export default function PrivShareWizard() {
           </div>
 
           <div style={{ marginTop: 16 }}>
+            {trafficLight.status === "YELLOW" && (
+              <input
+                type="text"
+                className="ps-input"
+                value={overrideReason}
+                onChange={(e) => setOverrideReason(e.target.value)}
+                placeholder="Enter override reason (required for YELLOW)"
+                style={{
+                  display: "block",
+                  width: "100%",
+                  maxWidth: 420,
+                  marginBottom: 10,
+                }}
+              />
+            )}
             <button
               onClick={handleExportPackage}
               disabled={busy || trafficLight.status === "RED"}
